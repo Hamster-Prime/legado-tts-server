@@ -118,7 +118,7 @@ class TestResolveProvider:
 
 class TestDoubaoVoiceCatalog:
     def test_official_voice_names(self):
-        assert DOUBAO_VOICES == [
+        assert [voice for voice in DOUBAO_VOICES if voice['name'].endswith(' 2.0')] == [
             {'id': 'zh_female_cancan_uranus_bigtts', 'name': '知性灿灿 2.0'},
             {'id': 'zh_female_shuangkuaisisi_uranus_bigtts', 'name': '爽快思思 2.0'},
             {'id': 'zh_female_tiexinnvsheng_uranus_bigtts', 'name': '贴心女声 2.0'},

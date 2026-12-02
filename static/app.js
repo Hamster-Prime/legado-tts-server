@@ -1169,6 +1169,12 @@
         updateFallbackControls();
     }
 
+    function hydrateDoubaoSettings(source) {
+        const model = initialConfigValue(source, 'doubao_model', 'auto');
+        const select = $('doubao-model');
+        if (select) select.value = ['auto', 'seed-tts-2.0', 'doubao-seed-tts-3.0'].includes(model) ? model : 'auto';
+    }
+
     function renderFallbackVoiceOptions(voices = [], selectedVoice = '') {
         const select = $('fallback-voice');
         if (!select) return;
@@ -1497,7 +1503,7 @@
         if (hint) {
             hint.textContent = fish
                 ? '填写 Fish Audio 声音模型的 Reference ID；保存后可从上方列表一键选择。'
-                : '填写火山引擎的 voice_type；保存后可从上方列表一键选择。';
+                : '填写火山引擎的 voice_type；复刻音色请在“自定义音色模型”中选择开通的版本。';
         }
         $('custom-voice-summary').textContent = `${voices.length} 个已保存音色`;
         $('custom-voice-empty').hidden = Boolean(voices.length);
@@ -3025,6 +3031,7 @@
         }
         const hydratedConfig = Object.assign({}, INITIAL, loadedConfig || {});
         hydrateFallbackSettings(hydratedConfig);
+        hydrateDoubaoSettings(hydratedConfig);
         if (loadedConfig) {
             if (hasOwn(PROVIDERS, loadedConfig.provider)) {
                 state.provider = loadedConfig.provider;

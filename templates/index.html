@@ -486,6 +486,16 @@
                               <button class="input-action-btn" type="button" data-toggle-secret="doubao-api-key" aria-label="显示或隐藏密钥" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-eye"/></svg></button>
                             </div>
                           </div>
+                          <p class="field-hint">选择名称带“3.0”的音色即可使用新模型；已有 2.0 音色继续可用，共用此 API Key。</p>
+                          <div class="field">
+                            <label class="field-label" for="doubao-model">自定义音色模型</label>
+                            <select id="doubao-model" data-config-field="doubao_model" class="select-control" aria-describedby="doubao-model-help">
+                              <option value="auto">自动识别（未知版本使用 2.0）</option>
+                              <option value="seed-tts-2.0">TTS 2.0</option>
+                              <option value="doubao-seed-tts-3.0">TTS 3.0</option>
+                            </select>
+                            <p id="doubao-model-help" class="field-hint">仅影响 ID 中没有版本信息的自定义或复刻音色；内置音色自动使用对应模型。</p>
+                          </div>
                         </div>
                         <div class="provider-settings" data-settings-provider="tencent" hidden>
                           <div class="form-row">

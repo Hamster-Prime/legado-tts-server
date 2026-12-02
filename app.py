@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from flask import (
     Flask, request, Response, render_template, jsonify, after_this_request,
@@ -372,7 +372,7 @@ _daily_char_lock = threading.Lock()
 _daily_cleanup_counter = 0
 
 
-def _provider_config_fingerprint(provider, voice):
+def _provider_config_fingerprint(provider, voice, config=None):
     """Hash provider settings that can change the rendered audio.
 
     Keeping the raw credentials out of the cache key avoids retaining secrets
@@ -387,8 +387,12 @@ def _provider_config_fingerprint(provider, voice):
     }.get(provider)
     if not fields:
         return ''
-    config = load_config()
+    config = load_config() if config is None else config
     values = [str(config.get(field, '')) for field in fields]
+    if provider == 'doubao':
+        # A custom voice can use either protocol. Never reuse audio rendered
+        # with a different model, including a per-request OpenAI selection.
+        values.append(_doubao_model_for_voice(voice, config))
     if provider == 'fishaudio' and voice != 'custom':
         # Presets never use the saved custom reference.
         values[-1] = ''
@@ -396,14 +400,17 @@ def _provider_config_fingerprint(provider, voice):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:20]
 
 
-def _cache_key(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz'):
+def _cache_key(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz', config=None):
     """Cache key covering every parameter that changes the rendered audio.
 
     style/volume/pitch must be part of the key: otherwise two requests for the
     same text and voice with different prosody return each other's audio.
     """
-    fingerprint = _provider_config_fingerprint(provider, voice)
-    return (provider, fingerprint, voice, int(round(pct)), style or '',
+    fingerprint = _provider_config_fingerprint(provider, voice, config)
+    rate = (pct if provider == 'doubao'
+            and _doubao_model_for_voice(voice, config) == DOUBAO_V3_MODEL
+            else int(round(pct)))
+    return (provider, fingerprint, voice, rate, style or '',
             volume or '', pitch or '', text)
 
 
@@ -824,6 +831,9 @@ DOUBAO_DEFAULT_VOICE = 'zh_female_cancan_uranus_bigtts'
 DEFAULT_CONFIG = {
     'provider': 'edge',
     'doubao_api_key': '',
+    # Built-in voice IDs select their own model; this preference disambiguates
+    # custom/cloned IDs that do not contain a model version.
+    'doubao_model': 'auto',
     # Kept under its historical key for compatibility; this is the Doubao
     # provider's saved voice, not the cross-provider request default.
     'default_voice': DOUBAO_DEFAULT_VOICE,
@@ -855,8 +865,11 @@ DEFAULT_CONFIG = {
 # Voice catalogs
 # ──────────────────────────────────────────────
 DOUBAO_RESOURCE_ID = 'seed-tts-2.0'
+DOUBAO_V3_MODEL = 'doubao-seed-tts-3.0'
+DOUBAO_V3_TEXT_LIMIT = 10000
+DOUBAO_MODELS = ('auto', DOUBAO_RESOURCE_ID, DOUBAO_V3_MODEL)
 
-DOUBAO_VOICES = [
+DOUBAO_V2_VOICES = [
     {"id": "zh_female_cancan_uranus_bigtts", "name": "知性灿灿 2.0"},
     {"id": "zh_female_shuangkuaisisi_uranus_bigtts", "name": "爽快思思 2.0"},
     {"id": "zh_female_tiexinnvsheng_uranus_bigtts", "name": "贴心女声 2.0"},
@@ -870,7 +883,84 @@ DOUBAO_VOICES = [
     {"id": "zh_female_shaoergushi_uranus_bigtts", "name": "少儿故事 2.0"},
 ]
 
-# Public 2.0 voices currently use these prefixes. A configured custom speaker
+# Official TTS 3.0 catalog (deduplicated by voice_type), including Chinese,
+# English, narration, conversational, and dialect voices.
+DOUBAO_V3_DEFAULT_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts'
+DOUBAO_V3_VOICES = [
+    {'id': 'multi_female_tuanzi_v3_uranus_bigtts', 'name': '团子 3.0'},
+    {'id': 'multi_male_taocheng_v3_uranus_bigtts', 'name': '小天 3.0'},
+    {'id': 'multi_male_m191_v3_uranus_bigtts', 'name': '云舟 3.0'},
+    {'id': 'multi_female_zhixingnv_v3_uranus_bigtts', 'name': '知性女声 3.0'},
+    {'id': 'multi_female_xinlingjitang_v3_uranus_bigtts', 'name': '心灵鸡汤 3.0'},
+    {'id': 'multi_male_jamie_v3_uranus_bigtts', 'name': 'Jamie 3.0'},
+    {'id': 'multi_female_wenrouxiaoya_v3_uranus_bigtts', 'name': '温柔小雅 3.0'},
+    {'id': 'multi_male_youyoujunzi_v3_uranus_bigtts', 'name': '悠悠君子 3.0'},
+    {'id': 'multi_female_wenroushunv_v3_uranus_bigtts', 'name': '温柔淑女 3.0'},
+    {'id': 'multi_male_yangguangqingnian_v3_uranus_bigtts', 'name': '阳光青年 3.0'},
+    {'id': 'multi_female_kefunvsheng_v3_uranus_bigtts', 'name': '暖阳女声 3.0'},
+    {'id': 'multi_female_huoliyingxiao_nv_v3_uranus_bigtts', 'name': '活力小满 3.0'},
+    {'id': 'multi_female_wenroucuishou_lingling_v3_uranus_bigtts', 'name': '外呼凌凌 3.0'},
+    {'id': 'multi_female_jietingkefu_wanjun_v3_uranus_bigtts', 'name': '客服婉君 3.0'},
+    {'id': 'multi_female_yingxiaokefu_xiaonan_v3_uranus_bigtts', 'name': '营销小楠 3.0'},
+    {'id': 'multi_female_sarah_v3_uranus_bigtts', 'name': 'Sarah 3.0'},
+    {'id': 'multi_female_wenrouzhishijieshuonv_v3_uranus_bigtts', 'name': 'Megan 3.0'},
+    {'id': 'multi_female_scarlet_p1_v3_uranus_bigtts', 'name': 'Scarlet 3.0'},
+    {'id': 'multi_female_lana_del_rey_parky_s_p1_v3_uranus_bigtts', 'name': 'Ivy 3.0'},
+    {'id': 'multi_female_jenny_v3_uranus_bigtts', 'name': 'Jenny 3.0'},
+    {'id': 'multi_female_yingyujiaoxue_v3_uranus_bigtts', 'name': 'Tina老师 3.0'},
+    {'id': 'multi_female_zendaya_p1_v3_uranus_bigtts', 'name': 'Zendaya 3.0'},
+    {'id': 'multi_female_myra_cmb_v3_uranus_bigtts', 'name': 'Sunny 3.0'},
+    {'id': 'multi_female_myra_v3_uranus_bigtts', 'name': 'Myra 3.0'},
+    {'id': 'multi_male_michael_kevin_v3_uranus_bigtts', 'name': 'Michael_Kevin 3.0'},
+    {'id': 'multi_male_michael_v3_uranus_bigtts', 'name': 'Hank 3.0'},
+    {'id': 'multi_female_mel_v3_uranus_bigtts', 'name': 'Mel 3.0'},
+    {'id': 'multi_male_kevin_v3_uranus_bigtts', 'name': 'Kevin 3.0'},
+    {'id': 'multi_male_josh_coery_v3_uranus_bigtts', 'name': 'Josiah 3.0'},
+    {'id': 'multi_female_xiaoxue_v3_uranus_bigtts', 'name': '儿童绘本 3.0'},
+    {'id': 'multi_male_xuanyijieshuo_v3_uranus_bigtts', 'name': '悬疑解说 3.0'},
+    {'id': 'multi_female_shaoergushi_v3_uranus_bigtts', 'name': '少儿故事 3.0'},
+    {'id': 'multi_male_shenyeboke_v3_uranus_bigtts', 'name': '深夜播客 3.0'},
+    {'id': 'multi_male_qingcang_v3_uranus_bigtts', 'name': '擎苍 3.0'},
+    {'id': 'multi_male_m208_v3_uranus_bigtts', 'name': 'Levi 3.0'},
+    {'id': 'multi_male_audiobooknick_v3_uranus_bigtts', 'name': 'Peter 3.0'},
+    {'id': 'multi_male_mpho_v3_uranus_bigtts', 'name': 'Owen 3.0'},
+    {'id': 'multi_male_benukaudiobook_v3_uranus_bigtts', 'name': 'Tobias 3.0'},
+    {'id': 'multi_male_marcus_v3_uranus_bigtts', 'name': 'Marcus 3.0'},
+    {'id': 'multi_female_tvbnv_v3_uranus_bigtts', 'name': 'TVB女声 3.0'},
+    {'id': 'multi_male_yizhipiannan_v3_uranus_bigtts', 'name': '译制片男 3.0'},
+    {'id': 'multi_female_qiaopinv_v3_uranus_bigtts', 'name': '俏皮女声 3.0'},
+    {'id': 'multi_male_sunwukong_v3_uranus_bigtts', 'name': '猴哥 3.0'},
+    {'id': 'multi_female_peiqi_v3_uranus_bigtts', 'name': '佩奇猪 3.0'},
+    {'id': 'multi_male_ruyayichen_v3_uranus_bigtts', 'name': '儒雅逸辰 3.0'},
+    {'id': 'multi_female_mizai_v3_uranus_bigtts', 'name': '黑猫侦探社咪仔 3.0'},
+    {'id': 'multi_male_liangsangmengzai_v3_uranus_bigtts', 'name': '亮嗓萌仔 3.0'},
+    {'id': 'multi_female_liuchangnv_v3_uranus_bigtts', 'name': '流畅女声 3.0'},
+    {'id': 'multi_male_lanyinmianbao_v3_uranus_bigtts', 'name': '懒音绵宝 3.0'},
+    {'id': 'multi_female_chunribu_v3_uranus_bigtts', 'name': '春日部姐姐 3.0'},
+    {'id': 'multi_female_xiaohe_taiwan_v3_uranus_bigtts', 'name': '小何 3.0'},
+    {'id': 'multi_male_kailangdidi_v3_uranus_bigtts', 'name': '开朗弟弟 3.0'},
+    {'id': 'multi_male_tim_v3_uranus_bigtts', 'name': 'Tim 3.0'},
+    {'id': 'multi_female_stokie_v3_uranus_bigtts', 'name': 'Stokie 3.0'},
+    {'id': 'multi_female_lisa_v3_uranus_bigtts', 'name': 'Lisa 3.0'},
+    {'id': 'multi_female_lisaamused_v3_uranus_bigtts', 'name': 'Grace 3.0'},
+    {'id': 'multi_female_dacey_v3_uranus_bigtts', 'name': 'Dacey 3.0'},
+    {'id': 'multi_male_emompho_v3_uranus_bigtts', 'name': 'Mpho 3.0'},
+    {'id': 'multi_female_emosarah_v3_uranus_bigtts', 'name': 'Naomi 3.0'},
+    {'id': 'multi_female_changshadialectfemalevoicedb_1_v3_uranus_bigtts', 'name': '长沙小湘 3.0'},
+    {'id': 'multi_male_cantonesemalevoicedb_3_v3_uranus_bigtts', 'name': '粤语小滨 3.0'},
+    {'id': 'multi_female_henandialectfemalevoicedb_1_v3_uranus_bigtts', 'name': '豫州小妮 3.0'},
+    {'id': 'multi_female_sichuandialectfemalevoicedb_3_v3_uranus_bigtts', 'name': '安逸川妹 3.0'},
+    {'id': 'multi_female_cantonesefemalevoicedb_4_v3_uranus_bigtts', 'name': '粤语小洁 3.0'},
+    {'id': 'multi_female_sharron_v3_uranus_bigtts', 'name': 'Sharron 3.0'},
+    {'id': 'multi_male_motivational-coach_v3_uranus_bigtts', 'name': 'Rory 3.0'},
+    {'id': 'multi_female_rachel_p1_v3_uranus_bigtts', 'name': 'Rachel 3.0'},
+    {'id': 'multi_male_michael-mouse_v3_uranus_bigtts', 'name': 'Chip 3.0'},
+    {'id': 'multi_male_joker_v3_uranus_bigtts', 'name': 'Joker 3.0'},
+]
+# Preserve the historical 2.0 ordering and saved default when upgrading.
+DOUBAO_VOICES = DOUBAO_V2_VOICES + DOUBAO_V3_VOICES
+
+# Public Doubao voices currently use these prefixes. A configured custom speaker
 # may use another identifier (for example a cloned voice), which is handled by
 # the explicit provider path below instead of relying on prefix inference.
 _DOUBAO_VOICE_PREFIXES = ('zh_', 'en_', 'multi_', 'ICL_', 'saturn_')
@@ -998,6 +1088,7 @@ OPENAI_TTS_MODELS = (
 OPENAI_PROVIDER_MODELS = {
     'legado-edge-tts': 'edge',
     'legado-volcengine-tts': 'doubao',
+    DOUBAO_V3_MODEL: 'doubao',
     'legado-tencent-tts': 'tencent',
     'legado-xiaomi-mimo-tts': 'xiaomi',
     'legado-fish-audio-tts': 'fishaudio',
@@ -1011,7 +1102,8 @@ OPENAI_PROVIDER_MODEL_ALIASES = {
     'doubao-tts': 'doubao',
     'volcengine-tts': 'doubao',
     'volcengine': 'doubao',
-    'seed-tts-2.0': 'doubao',
+    DOUBAO_RESOURCE_ID: 'doubao',
+    'seed-tts-3.0': 'doubao',
     'doubao': 'doubao',
     'tencent-tts': 'tencent',
     'tencent': 'tencent',
@@ -1029,6 +1121,11 @@ OPENAI_PROVIDER_MODEL_ALIASES = {
     'fishaudio': 'fishaudio',
 }
 OPENAI_TTS_MODELS = OPENAI_TTS_MODELS + tuple(OPENAI_PROVIDER_MODELS)
+_DOUBAO_MODEL_ALIASES = {
+    DOUBAO_RESOURCE_ID: DOUBAO_RESOURCE_ID,
+    DOUBAO_V3_MODEL: DOUBAO_V3_MODEL,
+    'seed-tts-3.0': DOUBAO_V3_MODEL,
+}
 CUSTOM_VOICE_PROVIDERS = ('doubao', 'fishaudio')
 MAX_CUSTOM_VOICES_PER_PROVIDER = 100
 MAX_CUSTOM_VOICE_NAME_LENGTH = 80
@@ -1806,6 +1903,7 @@ def _record_fallback(success=False):
 # ──────────────────────────────────────────────
 
 DOUBAO_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'
+DOUBAO_V3_TTS_URL = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming'
 
 
 _RETRYABLE_TRANSPORT_ERRORS = (
@@ -1839,9 +1937,15 @@ class ProviderStreamError(RuntimeError):
         self.retry_after = retry_after
 
 
-def stream_doubao(text, voice, speech_rate=0, section_id=None, config=None):
-    """Yield MP3 chunks from Volcengine's v3 HTTP Chunked TTS API."""
+def stream_doubao(text, voice, speech_rate=0, section_id=None, config=None,
+                  style=None, volume='+0%'):
+    """Yield MP3 using the API matching the selected Doubao voice generation."""
     config = load_config() if config is None else config
+    if _doubao_model_for_voice(voice, config) == DOUBAO_V3_MODEL:
+        yield from stream_doubao_v3(
+            text, voice, speech_rate=speech_rate, section_id=section_id,
+            config=config, style=style, volume=volume)
+        return
     api_key = config.get('doubao_api_key', '')
     if not api_key:
         raise ProviderStreamError("未配置火山引擎 API Key", retryable=False)
@@ -1944,6 +2048,148 @@ def stream_doubao(text, voice, speech_rate=0, section_id=None, config=None):
             resp.close()
 
 
+def _doubao_v3_error(event, *, status_code=None, detail='', request_id='',
+                     retry_after=None):
+    """Keep the documented error code and request ID in diagnostics."""
+    error = event.get('error', {}) if isinstance(event, dict) else {}
+    if not isinstance(error, dict):
+        error = {}
+    code = error.get('code')
+    error_type = error.get('type')
+    message = str(error.get('message') or detail or 'Unknown error')[:500]
+    request_id = error.get('request_id') or request_id
+    suffix = f' request_id={request_id}' if request_id else ''
+    if error.get('param'):
+        suffix = f" param={error['param']}{suffix}"
+    label = f'HTTP {status_code}' if status_code is not None else 'API'
+    if code:
+        label += f' {code}'
+    return ProviderStreamError(
+        f'火山引擎 TTS 3.0 {label}: {message}{suffix}',
+        retryable=(
+            _is_retryable_http_status(status_code) if status_code is not None
+            else error_type in ('rate_limit_error', 'internal_error')
+            or code in ('rate_limit_exceeded', 'concurrent_limit_exceeded', 'internal_error')
+        ),
+        status_code=status_code, provider_code=code, retry_after=retry_after,
+    )
+
+
+def stream_doubao_v3(text, voice, speech_rate=0, section_id=None, config=None,
+                     style=None, volume='+0%'):
+    """Decode Seed TTS 3.0 JSONL events into ordered MP3 audio chunks."""
+    config = load_config() if config is None else config
+    api_key = config.get('doubao_api_key', '')
+    if not api_key:
+        raise ProviderStreamError('未配置火山引擎 API Key')
+    if len(text) > DOUBAO_V3_TEXT_LIMIT:
+        raise ProviderStreamError('火山引擎 TTS 3.0 单次文本不能超过 10000 字符')
+    settings = {'speed': max(0.5, min(2.0, 1.0 + speech_rate / 100))}
+    if volume not in (None, ''):
+        match = re.fullmatch(r'([+-]?\d+(?:\.\d+)?)%', str(volume).strip())
+        if match is None:
+            raise ProviderStreamError('火山引擎 TTS 3.0 音量须使用百分比，例如 +20%')
+        settings['volume'] = max(0.5, min(2.0, 1.0 + float(match[1]) / 100))
+    if style:
+        settings['instructions'] = [style]
+    # Our pitch field is in Hz; the 3.0 API expects a relative integer in
+    # [-12, 12]. Keep the native default, rather than misinterpreting Hz.
+    payload = {
+        'text': text,
+        'model_id': DOUBAO_V3_MODEL,
+        'language_code': 'auto',
+        'output_format': {'format': 'mp3', 'sample_rate': 24000, 'bit_rate': 64000},
+        'voice_settings': settings,
+    }
+    if section_id:
+        payload['session_id'] = section_id
+    request_id = str(uuid.uuid4())
+    headers = {
+        'Content-Type': 'application/json',
+        'X-Api-Key': api_key,
+        'X-Request-Id': request_id,
+    }
+    response = None
+    received_audio = False
+    completed = False
+    try:
+        response = _http_session.post(
+            DOUBAO_V3_TTS_URL.format(voice_id=quote(voice, safe='')),
+            # Never forward our custom credential header to a redirect target.
+            headers=headers, json=payload, stream=True, allow_redirects=False,
+            timeout=(min(REQUEST_TIMEOUT, 10), REQUEST_TIMEOUT),
+        )
+        request_id = response.headers.get('X-Request-Id', request_id)
+        if not 200 <= response.status_code < 300:
+            detail = (response.text or '').strip()
+            try:
+                event = json.loads(detail)
+            except (TypeError, ValueError):
+                event = None
+            raise _doubao_v3_error(
+                event, status_code=response.status_code,
+                detail=detail or getattr(response, 'reason', 'Unknown'),
+                request_id=request_id, retry_after=_retry_after_seconds(response),
+            )
+        # requests buffers partial lines across network chunks and splits chunks
+        # containing several events. Decode UTF-8 after those lines are complete.
+        for raw_line in response.iter_lines(decode_unicode=False):
+            if not raw_line or not raw_line.strip():
+                continue
+            try:
+                if isinstance(raw_line, bytes):
+                    raw_line = raw_line.decode('utf-8')
+                event = json.loads(raw_line)
+            except (TypeError, ValueError) as e:
+                raise ProviderStreamError(f'火山引擎 TTS 3.0 返回了无效 JSON: {e}') from e
+            if not isinstance(event, dict):
+                raise ProviderStreamError('火山引擎 TTS 3.0 返回了无效事件')
+            kind = event.get('event')
+            if kind == 'error':
+                raise _doubao_v3_error(event, request_id=request_id)
+            if kind == 'final':
+                if (event.get('reason') != 'TTS_STREAM_FINAL_REASON_CLOSED'
+                        or event.get('is_final', True) is not True):
+                    raise ProviderStreamError(
+                        f"火山引擎 TTS 3.0 流式响应未正常结束: {event.get('reason')}",
+                        retryable=True,
+                    )
+                completed = True
+                break
+            if kind in ('ready', 'alignment'):
+                continue
+            if kind != 'audio':
+                raise ProviderStreamError(f'火山引擎 TTS 3.0 返回了未知事件: {kind}')
+            encoded = event.get('audio')
+            if not isinstance(encoded, str):
+                raise ProviderStreamError('火山引擎 TTS 3.0 返回了无效音频数据')
+            try:
+                audio = base64.b64decode(encoded, validate=True)
+            except (TypeError, ValueError) as e:
+                raise ProviderStreamError(f'火山引擎 TTS 3.0 返回了无效音频数据: {e}') from e
+            if audio:
+                received_audio = True
+                yield audio
+        if not completed:
+            raise ProviderStreamError(
+                f'火山引擎 TTS 3.0 流式响应未正常结束 request_id={request_id}',
+                retryable=True,
+            )
+        if not received_audio:
+            raise ProviderStreamError(
+                f'火山引擎 TTS 3.0 返回空音频 request_id={request_id}', retryable=True)
+    except ProviderStreamError:
+        raise
+    except Exception as e:
+        raise ProviderStreamError(
+            f'火山引擎 TTS 3.0 请求失败: {e} request_id={request_id}',
+            retryable=isinstance(e, _RETRYABLE_TRANSPORT_ERRORS),
+        ) from e
+    finally:
+        if response is not None:
+            response.close()
+
+
 def _provider_attempts(provider, config, operation):
     """Retry a buffered operation, or just opening a stream, never its live body."""
     policy = _fallback_policy(config)
@@ -1966,13 +2212,26 @@ def _provider_attempts(provider, config, operation):
                 time.sleep(sleep_seconds)
 
 
-def synthesize_doubao(text, voice, speech_rate=0, config=None):
+def _stream_doubao_text(text, voice, speech_rate, config, style, volume):
+    """Associate consecutive parts of one utterance, never independent requests."""
+    section_id = str(uuid.uuid4())
+    v3 = _doubao_model_for_voice(voice, config) == DOUBAO_V3_MODEL
+    limit = min(CHUNK_SIZE, DOUBAO_V3_TEXT_LIMIT) if v3 else CHUNK_SIZE
+    for part in _split_text_chunks(text, limit):
+        if part.strip():
+            yield from stream_doubao(part, voice, speech_rate=speech_rate,
+                                     section_id=section_id, config=config,
+                                     style=style, volume=volume)
+
+
+def synthesize_doubao(text, voice, speech_rate=0, config=None, style=None, volume='+0%'):
     """Collect the streaming Volcengine response for non-streaming callers."""
     config = load_config() if config is None else config
     try:
-        return _provider_attempts('doubao', config, lambda: b''.join(stream_doubao(
-            text, voice, speech_rate=speech_rate, section_id=str(uuid.uuid4()),
-            config=config))), None
+        # Retry the entire buffered utterance with a new session, not a failed
+        # part in the same session: the upstream may already have accepted it.
+        return _provider_attempts('doubao', config, lambda: b''.join(
+            _stream_doubao_text(text, voice, speech_rate, config, style, volume))), None
     except ProviderStreamError as e:
         return None, str(e)
 
@@ -2968,7 +3227,7 @@ def _apply_pronunciation_dict(text):
     return pattern.sub(lambda m: entries[m.group(0)], text)
 
 
-def dispatch(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz'):
+def dispatch(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz', config=None):
     """Route to the correct TTS provider and return (audio_bytes, error, actual_provider, actual_voice).
     When enabled in the persisted fallback policy and a non-edge provider
     fails, synthesize with the configured Edge voice after provider retries.
@@ -2978,7 +3237,8 @@ def dispatch(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz')
     if not text:
         return None, 'Text is empty after cleaning', None, None
 
-    audio, err = _dispatch_impl(provider, text, voice, pct, style=style, volume=volume, pitch=pitch)
+    audio, err = _dispatch_impl(provider, text, voice, pct, style=style, volume=volume,
+                               pitch=pitch, config=config)
     if audio:
         return audio, None, provider, voice
 
@@ -2991,7 +3251,7 @@ def dispatch(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz')
     })
 
     # Fallback to Edge TTS if enabled and primary provider is not edge.
-    policy = _fallback_policy()
+    policy = _fallback_policy(config)
     allow_fallback = True
     if has_request_context():
         allow_fallback = getattr(request, '_tts_allow_fallback', True)
@@ -3016,10 +3276,12 @@ def dispatch(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz')
     return None, err, None, None
 
 
-def _dispatch_impl(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz'):
+def _dispatch_impl(provider, text, voice, pct, style=None, volume='+0%', pitch='+0Hz', config=None):
     """Internal dispatch without fallback. Chunks long text and joins the segments."""
+    if provider == 'doubao' and config is None:
+        config = load_config()
     # Whole-text cache hit short-circuits chunking entirely
-    whole_key = _cache_key(provider, text, voice, pct, style, volume, pitch)
+    whole_key = _cache_key(provider, text, voice, pct, style, volume, pitch, config=config)
     cached = _cache_get(whole_key)
     with _metrics_lock:
         _metrics['cache_lookups_total'] += 1
@@ -3029,17 +3291,19 @@ def _dispatch_impl(provider, text, voice, pct, style=None, volume='+0%', pitch='
         log.info("Cache hit: provider=%s voice=%s chars=%d", provider, voice, len(text))
         return cached, None
 
-    chunks = _split_text_chunks(text)
-    if len(chunks) == 1:
-        # whole_key is this chunk's key and we just missed on it — don't probe twice
-        return _dispatch_single(provider, chunks[0], voice, pct, style=style,
-                                volume=volume, pitch=pitch, use_cache=False)
+    # 3.0 conditions each part on preceding ones. The client splits the text
+    # within one session; don't reuse (or populate) independent chunk caches.
+    if (len(text) <= CHUNK_SIZE or
+            (provider == 'doubao' and _doubao_model_for_voice(voice, config) == DOUBAO_V3_MODEL)):
+        return _dispatch_single(provider, text, voice, pct, style=style,
+                                volume=volume, pitch=pitch, use_cache=False, config=config)
 
+    chunks = _split_text_chunks(text)
     log.info("Long text (%d chars) split into %d chunks", len(text), len(chunks))
     segments = []
     for i, chunk in enumerate(chunks):
         audio, err = _dispatch_single(provider, chunk, voice, pct,
-                                      style=style, volume=volume, pitch=pitch)
+                                      style=style, volume=volume, pitch=pitch, config=config)
         if not audio:
             return None, f'Chunk {i+1}/{len(chunks)} failed: {err}'
         segments.append(audio)
@@ -3051,9 +3315,9 @@ def _dispatch_impl(provider, text, voice, pct, style=None, volume='+0%', pitch='
 
 
 def _dispatch_single(provider, text, voice, pct, style=None, volume='+0%',
-                     pitch='+0Hz', use_cache=True):
+                     pitch='+0Hz', use_cache=True, config=None):
     """Dispatch a single chunk to the correct TTS provider."""
-    cache_key = _cache_key(provider, text, voice, pct, style, volume, pitch)
+    cache_key = _cache_key(provider, text, voice, pct, style, volume, pitch, config=config)
     if use_cache:
         cached = _cache_get(cache_key)
         with _metrics_lock:
@@ -3068,7 +3332,8 @@ def _dispatch_single(provider, text, voice, pct, style=None, volume='+0%',
     elif provider == 'tencent':
         audio, err = synthesize_tencent(text, voice, max(-2, min(6, pct / 50)))
     elif provider == 'doubao':
-        audio, err = synthesize_doubao(text, voice, max(-50, min(100, pct)))
+        audio, err = synthesize_doubao(text, voice, max(-50, min(100, pct)),
+                                      style=style, volume=volume, config=config)
     elif provider == 'xiaomi':
         audio, err = synthesize_xiaomi(text, voice, max(0.2, min(3.0, 1.0 + pct / 100)))
     elif provider == 'fishaudio':
@@ -3094,14 +3359,15 @@ def _iter_provider_stream(provider, text, voice, pct, style, volume, pitch, conf
             text, voice, rate=_pct_to_rate(pct), style=style, volume=volume, pitch=pitch)
         return
 
-    section_id = str(uuid.uuid4()) if provider == 'doubao' else None
+    if provider == 'doubao':
+        yield from _stream_doubao_text(text, voice, max(-50, min(100, pct)),
+                                       config, style, volume)
+        return
+
     for part in _split_text_chunks(text):
         if not part.strip():
             continue
-        if provider == 'doubao':
-            yield from stream_doubao(part, voice, speech_rate=max(-50, min(100, pct)),
-                                     section_id=section_id, config=config)
-        elif provider == 'fishaudio':
+        if provider == 'fishaudio':
             yield from stream_fishaudio(part, voice, config=config)
         else:
             audio, error = _dispatch_single(provider, part, voice, pct,
@@ -3113,7 +3379,7 @@ def _iter_provider_stream(provider, text, voice, pct, style, volume, pitch, conf
 
 def _open_audio_stream(provider, text, voice, pct, style, volume, pitch, config):
     """Get just the first playable bytes before committing HTTP status and voice."""
-    key = _cache_key(provider, text, voice, pct, style, volume, pitch)
+    key = _cache_key(provider, text, voice, pct, style, volume, pitch, config=config)
     cached = _cache_get(key)
     with _metrics_lock:
         _metrics['cache_lookups_total'] += 1
@@ -3141,12 +3407,12 @@ def _open_audio_stream(provider, text, voice, pct, style, volume, pitch, config)
 
 
 def _mp3_stream_response(provider, text, voice, pct, style=None, volume='+0%',
-                         pitch='+0Hz', openai_format=None):
+                         pitch='+0Hz', openai_format=None, config=None):
     chars = len(text)
     clean = _clean_text(text)
     if not clean:
         return _error_response('Text is empty after cleaning', 400)
-    config = load_config()
+    config = load_config() if config is None else config
     actual_provider, actual_voice = provider, voice
     try:
         first, source, key = _open_audio_stream(
@@ -3431,7 +3697,7 @@ def speech_stream():
 
 
 _CONFIG_TEXT_FIELDS = (
-    'provider', 'default_voice', 'tencent_voice', 'edge_voice',
+    'provider', 'default_voice', 'doubao_model', 'tencent_voice', 'edge_voice',
     'xiaomi_voice', 'fishaudio_voice', 'fishaudio_reference_id',
     'fallback_voice',
 )
@@ -3479,6 +3745,29 @@ def _is_valid_provider_voice(provider, voice, config=None):
         library = _custom_voice_library(config)
         return any(item['id'] == voice for item in library['fishaudio'])
     return resolve_provider(voice) == provider
+
+
+def _doubao_voice_model(voice):
+    """Identify versioned public voices; opaque clone IDs need configuration."""
+    if '_v3_' in voice:
+        return DOUBAO_V3_MODEL
+    # Other published Mars/Moon/Uranus, ICL and Saturn voice IDs use these
+    # suffixes. A language prefix alone isn't a version (e.g. zh_my_clone).
+    if voice.startswith(_DOUBAO_VOICE_PREFIXES) and voice.endswith(('_bigtts', '_tob')):
+        return DOUBAO_RESOURCE_ID
+    return None
+
+
+def _doubao_model_for_voice(voice, config=None):
+    """Select the API generation without migrating a user's saved voice."""
+    version = _doubao_voice_model(voice)
+    if version:
+        return version
+    # The saved setting only selects the protocol for unversioned custom IDs.
+    config = load_config() if config is None else config
+    return (DOUBAO_V3_MODEL
+            if config.get('doubao_model') == DOUBAO_V3_MODEL
+            else DOUBAO_RESOURCE_ID)
 
 
 def _fallback_policy(config=None):
@@ -3778,6 +4067,8 @@ def _validate_config_payload(data, config=None):
     for key in (*_CONFIG_TEXT_FIELDS, *_CONFIG_CREDENTIAL_FIELDS):
         if key in data and not isinstance(data[key], str):
             return f'{key} 必须是字符串'
+    if 'doubao_model' in data and data['doubao_model'].strip() not in DOUBAO_MODELS:
+        return 'doubao_model 必须为 auto、seed-tts-2.0 或 doubao-seed-tts-3.0'
     for key in _CONFIG_BOOL_FIELDS:
         if key in data and type(data[key]) is not bool:
             return f'{key} 必须是布尔值'
@@ -4170,6 +4461,8 @@ def api_openapi():
                                      'description': '省略时使用已保存的默认服务商；自定义音色 ID 需显式指定',
                                  },
                                  'rate': {'type': 'string', 'description': '语速百分比', 'default': '0%'},
+                                 'style': {'type': 'string', 'description': 'Seed TTS 3.0 的表达指令，例如温柔自然'},
+                                 'volume': {'type': 'string', 'description': '音量百分比；Seed TTS 3.0 限制为 -50% 到 +100%', 'default': '+0%'},
                              },
                              'required': ['text']
                          }}}},
@@ -4186,6 +4479,7 @@ def api_openapi():
                                      'default': 'tts-1',
                                      'description': (
                                          '使用 legado-* 模型 ID 可固定路由到对应服务商；'
+                                         'doubao-seed-tts-3.0 固定使用火山 3.0 模型及音色；'
                                          'gpt/tts 模型按 voice 或服务器默认目标路由；'
                                          '客户端没有 voice 时，也可将可识别的服务商音色 ID 填在 model'
                                      ),
@@ -4228,7 +4522,7 @@ def api_openapi():
                                  },
                                  'instructions': {
                                      'type': 'string',
-                                     'description': '为兼容 OpenAI 请求而接受；当前聚合服务商不支持自由文本风格指令',
+                                     'description': 'Seed TTS 3.0 的表达指令；其余服务商接受此字段以兼容客户端',
                                  },
                              },
                              'required': ['input']
@@ -4769,7 +5063,7 @@ def openai_speech():
         "response_format": "mp3",        // mp3|wav|ogg|aac|flac|pcm|opus (non-mp3 requires ffmpeg)
         "speed": 1.0,                    // 0.25-4.0
         "stream_format": "audio",        // audio (default) | sse (Server-Sent Events streaming)
-        "instructions": "speak slowly"   // accepted for compatibility; currently ignored
+        "instructions": "speak slowly"   // expression instructions for Seed TTS 3.0
     }
     """
     try:
@@ -4830,6 +5124,27 @@ def openai_speech():
             return _error_response(
                 target_error, 400, 'invalid_request_error')
 
+        config = None
+        style = None
+        if provider == 'doubao':
+            # Snapshot once: do not mutate saved settings or switch models
+            # when a config edit occurs halfway through a streamed request.
+            config = load_config()
+            generation = _DOUBAO_MODEL_ALIASES.get(model.lower())
+            if generation:
+                if 'voice' not in data:
+                    if _doubao_model_for_voice(voice, config) != generation:
+                        voice = (DOUBAO_V3_DEFAULT_VOICE if generation == DOUBAO_V3_MODEL
+                                 else DOUBAO_DEFAULT_VOICE)
+                elif _doubao_voice_model(voice) not in (None, generation):
+                    return _error_response(f'Model {model} is incompatible with voice {voice}', 400)
+                config['doubao_model'] = generation
+            if _doubao_model_for_voice(voice, config) == DOUBAO_V3_MODEL:
+                instructions = data.get('instructions', '')
+                if not isinstance(instructions, str):
+                    return _error_response('instructions must be a string', 400)
+                style = instructions.strip() or None
+
         request._tts_provider = provider
         request._tts_voice = voice
         request._tts_chars = len(text)
@@ -4839,21 +5154,15 @@ def openai_speech():
         if quota_err:
             return quota_err
 
-        # OpenAI's GPT TTS models accept free-form instructions, while the
-        # aggregated providers expose only fixed prosody controls. Accept the
-        # field for client compatibility without sending an unsupported Edge
-        # ``style`` keyword (which would turn an otherwise valid request into
-        # a 500 response).
-        style = None
-
         # Convert speed (0.25-4.0) to percentage (-75% to +300%)
         pct = (speed - 1.0) * 100
 
         if resp_format == 'mp3' and _use_streaming_mp3(provider, text):
             return _mp3_stream_response(provider, text, voice, pct, style=style,
-                                        openai_format=stream_format)
+                                        openai_format=stream_format, config=config)
 
-        audio, error, actual_provider, actual_voice = dispatch(provider, text, voice, pct, style=style)
+        audio, error, actual_provider, actual_voice = dispatch(
+            provider, text, voice, pct, style=style, config=config)
 
         if audio:
             final_provider = actual_provider or provider
@@ -4968,13 +5277,17 @@ def openai_voices():
         for voice in _voice_catalog(
                 provider, config=config, include_custom=include_custom):
             raw_id = voice['id']
+            voice_model = model
+            if (provider == 'doubao'
+                    and _doubao_model_for_voice(raw_id, config) == DOUBAO_V3_MODEL):
+                voice_model = DOUBAO_V3_MODEL
             data.append({
                 'id': f'{provider}:{raw_id}',
                 'object': 'voice',
                 'name': voice['name'],
                 'provider': provider,
                 'voice_id': raw_id,
-                'model': model,
+                'model': voice_model,
                 **({'custom': True} if voice.get('custom') else {}),
             })
     return jsonify({'object': 'list', 'data': data})
@@ -5184,6 +5497,7 @@ def index():
             'fishaudio': initial_fishaudio_voice,
         },
         'doubaoVoiceIsCustom': doubao_voice_is_custom and not ADMIN_TOKEN,
+        'doubaoModel': 'auto' if ADMIN_TOKEN else _text_value('doubao_model', 'auto'),
         # Credential/reference details are hydrated through the authenticated
         # config endpoint when protection is enabled, never embedded anonymously.
         'fishaudioReferenceId': '' if ADMIN_TOKEN else _text_value('fishaudio_reference_id'),

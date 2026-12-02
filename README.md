@@ -22,7 +22,7 @@
 **核心能力**
 - 多源聚合：Edge TTS (免费)、火山引擎、腾讯云、小米MiMo、Fish Audio
 - 智能路由：单一接口，根据音色参数或 Web UI 保存的默认目标分发到对应 provider
-- 听书低延迟：火山引擎 v3 HTTP Chunked 单向流，上游音频分片生成后立即向 Legado 透传
+- 听书低延迟：火山 TTS 3.0 JSONL 与 2.0 HTTP Chunked 单向流，上游音频分片生成后立即向 Legado 透传
 - OpenAI 兼容：`/v1/audio/speech` + `/v1/models`，支持 MP3/WAV/OGG 输出
 - 长文本分块：自动按句子边界拆分；流式 Provider 逐段连续输出
 - 批量合成：`/api/speech/batch` 一次请求合成最多 20 段文本
@@ -68,7 +68,7 @@
 | 服务商 | 音色数 | 说明 |
 |--------|--------|------|
 | Edge TTS | 36 (精选) / 322 (完整) | 免费，中/英/日/韩/粤语/台湾腔，支持情感风格、音量、音调。`/api/voices` 返回精选列表，`/api/voices/edge/live` 返回微软完整列表 |
-| 火山引擎 | 11 个预设 + 自定义音色库 | 官方 2.0 音色名称，可保存多条命名 `voice_type` |
+| 火山引擎 | 69 个 3.0 + 11 个 2.0 预设 + 自定义音色库 | 按音色自动选择模型，可保存多条命名 `voice_type` |
 | 腾讯云 | 7 | 智菊、智斌、智兰等 |
 | 小米 MiMo | 3 | 风格控制、方言、歌声合成 |
 | Fish Audio | 默认 + 自定义音色库 | 可保存多条带名称的声音模型 Reference ID |
@@ -138,24 +138,38 @@ pytest -q
 
 ## 火山引擎配置
 
-火山引擎已切换到官方 v3 HTTP Chunked 单向流式语音合成接口，只使用一个 API Key：
+火山引擎同时支持最新 TTS 3.0 和现有 TTS 2.0，两者共用一个 API Key：
 
 1. 在火山引擎控制台的“API Key 管理”创建 Key。
 2. 打开本服务 Web 管理页，选择“火山引擎”。
-3. 填写 API Key。服务固定使用公共 2.0 音色资源 `seed-tts-2.0`。
-4. 在“选择音色”的“我的音色”中填写名称和 `voice_type`，保存后即可一键选择。
+3. 填写已开通相应模型与音色权限的 API Key。
+4. 选择名称带“3.0”的音色（如“团子 3.0”“悬疑解说 3.0”）并保存，即可使用新模型。现有 2.0 音色和已保存的默认音色继续使用原接口。
+5. 自定义音色可在“我的音色”中填写名称和 `voice_type`。如果复刻音色 ID 不含版本标记，在“自定义音色模型”中选择 3.0；默认“自动识别”会将这类 ID 交给 2.0。
 
-服务访问火山引擎时仅发送以下鉴权与模型选择请求头：
+TTS 3.0 调用 `POST https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming`，将音色 ID 编码为单个路径段，发送以下请求头：
+
+- `X-Api-Key: <你的 API Key>`
+- `Content-Type: application/json`
+- `X-Request-Id: <每次请求生成的 UUID>`
+
+请求体使用 `model_id: doubao-seed-tts-3.0`、`text`、`output_format` 和 `voice_settings`。服务将 JSONL 的 `audio` 事件逐段解码为 MP3（24 kHz、64 kbps），收到正常的 `final` 事件才视为合成成功。长文本分段共用 `session_id`，保持上下文关联。
+
+阅读接口的 `rate` 和 `volume` 使用百分比（如 `+20%`），3.0 会将它们限制在 0.5–2.0 倍；`style` 可传“温柔自然”等表达指令。OpenAI 兼容接口对应使用 `speed` 和 `instructions`。本接入返回音频，不返回字幕；也不会把原有 `pitch` 的 Hz 值转成 3.0 的音高偏移。
+
+TTS 2.0 保留原 HTTP Chunked 接口和请求头：
 
 - `X-Api-Key: <你的 API Key>`
 - `X-Api-Resource-Id: seed-tts-2.0`
 - `X-Api-Request-Id: <每次请求生成的 UUID>`
+
+3.0 仅支持 3.0 音色，不能将 2.0 / 1.0 音色送入新接口。内置音色以及含 `_v3_` 标记的音色会自动选择对应版本；`doubao_model` 仅用于无版本信息的自定义 ID，可选 `auto`、`seed-tts-2.0`、`doubao-seed-tts-3.0`。升级不会自动替换已选音色，也不会把原 2.0 请求改发到 3.0。
 
 配置文件中的对应字段为：
 
 ```json
 {
   "doubao_api_key": "your-api-key",
+  "doubao_model": "doubao-seed-tts-3.0",
   "default_voice": "S_custom_voice_123",
   "custom_voices": {
     "doubao": [
@@ -168,15 +182,18 @@ pytest -q
 
 自定义音色 ID 和名称会保存在服务端配置的 `custom_voices.doubao` 中，当前选中
 ID 保存在 `default_voice`。ID 支持字母、数字、点、下划线、连字符和冒号，
-最长 128 个字符；服务会把该值原样传给上游的 `speaker` 字段。旧配置中仅有
+最长 128 个字符；2.0 使用上游的 `speaker` 字段，3.0 使用 URL 路径中的 `voice_id`。旧配置中仅有
 `default_voice` 的自定义 ID 会自动加入音色库，并使用“未命名自定义音色”作为名称。
 
-旧的 `appid`、`access_token`、`cluster` 鉴权已完全移除，也不再发送旧的 `Authorization: Bearer; ...` 请求头。服务读取旧配置时会删除这些字段，不会把旧 Token 当作新 API Key。升级后需要重新填写 API Key。旧版 `mars/moon` 音色 ID 会自动映射到对应的 `uranus` 2.0 音色。
+如果还在用旧的 `appid`、`access_token`、`cluster` 配置，需要改填 API Key；已有 `doubao_api_key` 的用户不需要重新填写。项目没有独立的 1.0 合成接口，已收录的旧版 `mars/moon` 音色 ID 会自动映射到对应的 `uranus` 2.0 音色。
 
 注意：`doubao_api_key` 是服务访问火山引擎的出站凭证；环境变量 `API_KEYS` 是限制客户端访问本服务的入站凭证，两者用途不同。
 
 官方参考：
 
+- [TTS 3.0 单向流式语音合成 HTTP](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming?lang=zh)
+- [TTS 3.0 音色列表](https://docs.volcengine.com/docs/doubao-voice/voice-list-3-0-1)
+- [TTS 3.0 错误码](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-errors)
 - [单向流式语音合成 HTTP（单 API Key）](https://docs.volcengine.com/docs/6561/2528925?lang=zh)
 - [HTTP Chunked 响应格式与结束帧](https://www.volcengine.com/docs/6561/1598757?lang=zh)
 - [豆包语音合成模型 2.0 音色列表](https://www.volcengine.com/docs/6561/1257544?lang=zh)
@@ -316,12 +333,16 @@ OpenAI 兼容端点接受 `gpt-4o-mini-tts`、固定快照
 |----------|--------|--------------|
 | `legado-edge-tts` | Edge TTS | `zh-CN-XiaoxiaoNeural` |
 | `legado-volcengine-tts` | 火山引擎 | `zh_female_cancan_uranus_bigtts` |
+| `doubao-seed-tts-3.0` | 火山引擎 TTS 3.0 | 已选 3.0 音色，否则使用 `multi_female_tuanzi_v3_uranus_bigtts` |
 | `legado-tencent-tts` | 腾讯云 | `501002` |
 | `legado-xiaomi-mimo-tts` | 小米 MiMo | `mimo_default` / `default_zh` |
 | `legado-fish-audio-tts` | Fish Audio | `fish-default` 或已保存的 Reference ID |
 
 模型名也接受短别名，例如 `doubao-tts`、`fishaudio-tts`、`mimo-v2-tts`、
 `tencent-tts` 和 `edge-tts`。省略 `voice` 时使用该服务商在 Web 管理页保存的音色。
+`doubao-seed-tts-3.0`（别名 `seed-tts-3.0`）固定选择 3.0；省略 `voice`
+时使用已保存的 3.0 音色，否则使用“团子 3.0”。`seed-tts-2.0` 固定选择 2.0。
+指定的模型版本与音色不匹配时会返回参数错误。
 Fish Audio 的任意自定义音色可以先保存在服务端音色库，然后直接作为 `voice` 传入；
 常见的 32 位十六进制 Reference ID 也可以直接使用。
 也可以使用 `fishaudio:my-reference-id`、`doubao:voice_type` 这样的命名空间音色；
@@ -345,9 +366,10 @@ Fish Audio 的任意自定义音色可以先保存在服务端音色库，然后
 
 ```json
 {
-  "model": "legado-volcengine-tts",
-  "voice": "zh_female_cancan_uranus_bigtts",
-  "input": "这段文字由火山引擎合成。"
+  "model": "doubao-seed-tts-3.0",
+  "voice": "multi_female_tuanzi_v3_uranus_bigtts",
+  "input": "这段文字由火山引擎 TTS 3.0 合成。",
+  "instructions": "温柔自然，适合有声阅读"
 }
 ```
 
@@ -358,8 +380,8 @@ Fish Audio 的任意自定义音色可以先保存在服务端音色库，然后
 同一个 Base URL 可以添加多个模型条目，分别选择不同 Provider。
 
 Provider 专用模型请求失败时不会静默切换到 Edge，客户端会收到错误；成功响应的
-`X-TTS-Provider` 和 `X-TTS-Voice` 头部会标明实际目标。`instructions` 字段也可传入，
-但当前聚合服务商不支持自由文本风格提示，因此会忽略该字段；语速请使用标准
+`X-TTS-Provider` 和 `X-TTS-Voice` 头部会标明实际目标。火山 TTS 3.0 的
+`instructions` 会传入上游表达指令，其他服务商仍忽略该字段；语速请使用标准
 `speed` 参数。使用 `stream_format=sse` 时，服务返回 OpenAI 标准的
 `speech.audio.delta` / `speech.audio.done` 事件；本地服务商不提供 OpenAI token
 计量，因此结束事件中的 `usage` 三项为 `0`。默认 MP3 对 Edge、火山引擎和 Fish Audio

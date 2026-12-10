@@ -13,7 +13,7 @@
 
 ---
 
-<h2 align="center">🤝 赞助商</h2>
+<h2 align="center">🤝 特别感谢</h2>
 
 <table>
 <tr>
